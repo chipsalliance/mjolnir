@@ -87,7 +87,7 @@ const workerCallbacks = new Map();
 
 function initWasmWorker() {
   try {
-    worker = new Worker('web/wasm-worker.js', { type: 'module' });
+    worker = new Worker(getAssetUrl('web/wasm-worker.js'), { type: 'module' });
 
     worker.onmessage = (e) => {
       const { id, type, result, error } = e.data;
