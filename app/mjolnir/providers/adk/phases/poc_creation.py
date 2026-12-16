@@ -131,6 +131,8 @@ async def poc_creation_phase(
     phase_id = PHASE_POC_CREATION_ID
     phase_name = PHASE_POC_CREATION_NAME
     logger.info(f"Starting {phase_name} ({phase_id})...")
+    if (tracker := ctx.state.get("usage_tracker")) and hasattr(tracker, "set_phase"):
+        tracker.set_phase(phase_id)
 
     vulnerabilities = (
         node_input if isinstance(node_input, list) else list(ctx.state.get("vulnerabilities", []))
