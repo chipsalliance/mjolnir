@@ -42,6 +42,8 @@ async def _run_review_pass(
 ) -> list[Vulnerability]:
     """Shared adversarial review engine for both Initial Review (pre-PoC) and Final Review (with PoC)."""
     logger.info(f"Starting {phase_name} ({phase_id})...")
+    if (tracker := ctx.state.get("usage_tracker")) and hasattr(tracker, "set_phase"):
+        tracker.set_phase(phase_id)
 
     vulnerabilities = (
         node_input if isinstance(node_input, list) else list(ctx.state.get("vulnerabilities", []))
