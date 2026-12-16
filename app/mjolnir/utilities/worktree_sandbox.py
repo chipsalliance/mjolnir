@@ -27,6 +27,7 @@ from constants import (
     POC_ARTIFACTS_SUBDIR,
     POC_WORKTREES_SUBDIR,
     SANDBOX_ALLOWED_ENV_VARS,
+    SANDBOX_GIT_DIFF_EXCLUDES,
     TEST_PATH_TOKENS,
 )
 from utilities.command import run_command_capture
@@ -37,11 +38,495 @@ from utilities.logger import logger
 #   - [A-Z]?[a-z]+       : lowercase or TitleCase words (e.g. "test", "Foo", "Test")
 #   - [A-Z]+(?=[A-Z]|$)  : uppercase acronyms before another Capitalized word or end (e.g. "HTTP" in "HTTPTest")
 #   - [0-9]+             : numeric runs (e.g. "10" in "ast10x0")
-# Examples:
-#   "foo_test.spec" -> ["foo", "test", "spec"]
-#   "HTTPTest"      -> ["HTTP", "Test"]
-#   "dpe_attest"    -> ["dpe", "attest"]
 PATH_WORD_TOKEN_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)|[0-9]+")
+
+_LIBTEST_SUMMARY_RE = re.compile(r"test result:\s*\w+\.\s*(\d+)\s+passed;\s*(\d+)\s+failed;")
+_NEXTEST_SUMMARY_RE = re.compile(r"Summary\s*\[[^\]]*\]\s*(\d+)\s+tests?\s+run:")
+_GTEST_PASSED_RE = re.compile(r"\[\s*PASSED\s*\]\s*(\d+)\s+tests?")
+_GTEST_ZERO_RUN_RE = re.compile(r"\[\==========\]\s*Running\s+0\s+tests?\s+from\s+0\s+test")
+_BAZEL_ZERO_TESTS_RE = re.compile(r"Executed\s+0\s+out\s+of\s+0\s+tests|\bNO STATUS\b")
+
+_LOCKFILE_NAMES = frozenset({"cargo.lock", "module.bazel.lock"})
+_BAZEL_BUILD_NAMES = frozenset({"build", "build.bazel"})
+_ALLOWED_BAZEL_CALL_RE = re.compile(
+    r"^(?:load|[A-Za-z0-9_]*(?:_test|_tests|_unittest|_unittests|_sim|_tb|_fuzz)|test_suite)\s*\(",
+    re.DOTALL,
+)
+_TOML_HEADER_RE = re.compile(r"^\s*(\[\[?[^\[\]]+\]?\]?)\s*(?:#.*)?$")
+_SAFE_CARGO_SECTION_RE = re.compile(
+    r"^(?:\[dev-dependencies\]|\[target\.[^\]]+\.dev-dependencies\]|\[\[test\]\]|\[\[bench\]\])$",
+    re.IGNORECASE,
+)
+
+
+def _tokenize_rust(src: str) -> list[str] | None:
+    """Lexically tokenizes Rust source, stripping comments and whitespace while failing closed on unclosed literals."""
+    tokens: list[str] = []
+    n = len(src)
+    i = 0
+
+    while i < n:
+        ch = src[i]
+        if ch in " \t\r\n":
+            i += 1
+            continue
+
+        # Line comment
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            nl = src.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+
+        # Nested block comment /* ... */
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            if depth != 0:
+                return None
+            continue
+
+        # Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+        prefix_len = 0
+        if ch == "r":
+            prefix_len = 1
+        elif ch in ("b", "c") and i + 1 < n and src[i + 1] == "r":
+            prefix_len = 2
+        if prefix_len > 0:
+            k = i + prefix_len
+            hashes = 0
+            while k < n and src[k] == "#":
+                hashes += 1
+                k += 1
+            if k < n and src[k] == '"':
+                closing = '"' + ("#" * hashes)
+                end_pos = src.find(closing, k + 1)
+                if end_pos == -1:
+                    return None
+                end_idx = end_pos + len(closing)
+                tokens.append(src[i:end_idx])
+                i = end_idx
+                continue
+
+        # Byte / C string or byte-char prefix
+        if ch in ("b", "c") and i + 1 < n and src[i + 1] in ('"', "'"):
+            quote = src[i + 1]
+            if quote == '"':
+                k = i + 2
+                while k < n:
+                    if src[k] == "\\":
+                        k += 2
+                        continue
+                    if src[k] == '"':
+                        tokens.append(src[i : k + 1])
+                        i = k + 1
+                        break
+                    k += 1
+                else:
+                    return None
+                continue
+            if ch == "b" and quote == "'":
+                k = i + 2
+                if k < n and src[k] == "\\":
+                    end_q = src.find("'", k + 2)
+                else:
+                    end_q = k + 1 if k + 1 < n and src[k + 1] == "'" else -1
+                if end_q == -1:
+                    return None
+                tokens.append(src[i : end_q + 1])
+                i = end_q + 1
+                continue
+
+        # Standard string literal "..."
+        if ch == '"':
+            k = i + 1
+            while k < n:
+                if src[k] == "\\":
+                    k += 2
+                    continue
+                if src[k] == '"':
+                    tokens.append(src[i : k + 1])
+                    i = k + 1
+                    break
+                k += 1
+            else:
+                return None
+            continue
+
+        # Char literal ('x', '\n', '\u{...}') vs Rust lifetime ('a, 'static, '_)
+        if ch == "'":
+            if i + 1 < n and src[i + 1] == "\\":
+                end_q = src.find("'", i + 3)
+                if end_q == -1:
+                    return None
+                tokens.append(src[i : end_q + 1])
+                i = end_q + 1
+                continue
+            if i + 2 < n and src[i + 2] == "'" and src[i + 1] not in ("'", "\n", "\r"):
+                tokens.append(src[i : i + 3])
+                i += 3
+                continue
+            if i + 1 < n and (src[i + 1].isalpha() or src[i + 1] == "_"):
+                k = i + 2
+                while k < n and (src[k].isalnum() or src[k] == "_"):
+                    k += 1
+                tokens.append(src[i:k])
+                i = k
+                continue
+            tokens.append("'")
+            i += 1
+            continue
+
+        # Two-character path separator '::' (needed for #[tokio::test] and use foo::{...};)
+        if ch == ":" and i + 1 < n and src[i + 1] == ":":
+            tokens.append("::")
+            i += 2
+            continue
+
+        # Identifiers & numbers
+        if ch.isalnum() or ch == "_":
+            k = i + 1
+            while k < n and (src[k].isalnum() or src[k] == "_"):
+                k += 1
+            tokens.append(src[i:k])
+            i = k
+            continue
+
+        tokens.append(ch)
+        i += 1
+
+    return tokens
+
+
+def _is_rust_test_attribute(attr_inner: list[str]) -> bool:
+    """Returns True if an outer Rust attribute #[...] gates test-only compilation or a test function."""
+    if attr_inner == ["cfg", "(", "test", ")"]:
+        return True
+    paren_idx = attr_inner.index("(") if "(" in attr_inner else len(attr_inner)
+    path = attr_inner[:paren_idx]
+    if path == ["test"]:
+        return True
+    if len(path) >= 3 and path[-2:] == ["::", "test"]:
+        return True
+    return False
+
+
+def _consume_rust_attributed_item_end(tokens: list[str], start: int) -> int | None:
+    """Finds the token index immediately after the Rust item starting at `start`."""
+    n = len(tokens)
+    if start >= n:
+        return None
+
+    # Identify the primary item keyword to distinguish `;`-terminated items (use/const/static/type)
+    # from brace-or-semicolon items (mod/fn/struct/enum/union/trait/impl/extern/macro_rules).
+    probe = start
+    item_kw = ""
+    while probe < n:
+        tok = tokens[probe]
+        if tok == "pub":
+            probe += 1
+            if probe < n and tokens[probe] == "(":
+                depth = 1
+                probe += 1
+                while probe < n and depth > 0:
+                    if tokens[probe] == "(":
+                        depth += 1
+                    elif tokens[probe] == ")":
+                        depth -= 1
+                    probe += 1
+            continue
+        if tok in ("async", "unsafe", "default"):
+            probe += 1
+            continue
+        if tok == "extern":
+            if probe + 1 < n and tokens[probe + 1].startswith('"'):
+                if probe + 2 < n and tokens[probe + 2] == "fn":
+                    item_kw = "fn"
+                    break
+            item_kw = "extern"
+            break
+        if tok == "const":
+            if probe + 1 < n and tokens[probe + 1] in ("fn", "unsafe"):
+                probe += 1
+                continue
+            item_kw = "const"
+            break
+        item_kw = tok
+        break
+
+    semicolon_only = item_kw in {"use", "const", "static", "type"}
+    brace_depth = 0
+    paren_depth = 0
+    bracket_depth = 0
+    saw_item_brace = False
+
+    j = start
+    while j < n:
+        tok = tokens[j]
+        if tok == "{":
+            if brace_depth == 0 and paren_depth == 0 and bracket_depth == 0:
+                prev_tok = tokens[j - 1] if j > start else ""
+                if prev_tok != "::":
+                    saw_item_brace = True
+            brace_depth += 1
+        elif tok == "}":
+            brace_depth -= 1
+            if brace_depth < 0:
+                return None
+            if (
+                brace_depth == 0
+                and paren_depth == 0
+                and bracket_depth == 0
+                and saw_item_brace
+                and not semicolon_only
+            ):
+                return j + 1
+        elif tok == "(":
+            paren_depth += 1
+        elif tok == ")":
+            paren_depth -= 1
+            if paren_depth < 0:
+                return None
+        elif tok == "[":
+            bracket_depth += 1
+        elif tok == "]":
+            bracket_depth -= 1
+            if bracket_depth < 0:
+                return None
+        elif tok == ";" and brace_depth == 0 and paren_depth == 0 and bracket_depth == 0:
+            return j + 1
+        j += 1
+
+    return None
+
+
+def _strip_rust_test_tokens(tokens: list[str]) -> list[str] | None:
+    """Strips #[cfg(test)] and #[test] attributed items recursively while preserving all production tokens."""
+    out: list[str] = []
+    n = len(tokens)
+    i = 0
+
+    while i < n:
+        # Check for contiguous outer attribute group: #[ ... ] #[ ... ]
+        if tokens[i] == "#" and i + 1 < n and tokens[i + 1] == "[":
+            attr_start = i
+            j = i
+            has_test_attr = False
+            while j < n and tokens[j] == "#" and j + 1 < n and tokens[j + 1] == "[":
+                depth = 1
+                k = j + 2
+                while k < n and depth > 0:
+                    if tokens[k] == "[":
+                        depth += 1
+                    elif tokens[k] == "]":
+                        depth -= 1
+                    k += 1
+                if depth != 0:
+                    return None
+                inner = tokens[j + 2 : k - 1]
+                if _is_rust_test_attribute(inner):
+                    has_test_attr = True
+                j = k
+
+            if has_test_attr:
+                item_end = _consume_rust_attributed_item_end(tokens, j)
+                if item_end is None:
+                    return None
+                i = item_end
+                continue
+
+            out.extend(tokens[attr_start:j])
+            i = j
+            continue
+
+        # Recurse into inline `mod <name> { ... }` bodies so adding #[test] inside an existing module works
+        if (
+            tokens[i] == "mod"
+            and i + 2 < n
+            and (tokens[i + 1].isalnum() or "_" in tokens[i + 1])
+            and tokens[i + 2] == "{"
+        ):
+            depth = 1
+            k = i + 3
+            while k < n and depth > 0:
+                if tokens[k] == "{":
+                    depth += 1
+                elif tokens[k] == "}":
+                    depth -= 1
+                k += 1
+            if depth != 0:
+                return None
+            stripped_inner = _strip_rust_test_tokens(tokens[i + 3 : k - 1])
+            if stripped_inner is None:
+                return None
+            out.extend([tokens[i], tokens[i + 1], "{"])
+            out.extend(stripped_inner)
+            out.append("}")
+            i = k
+            continue
+
+        out.append(tokens[i])
+        i += 1
+
+    # Verify balanced delimiters across non-test tokens
+    b_d = p_d = k_d = 0
+    for tok in out:
+        if tok == "{":
+            b_d += 1
+        elif tok == "}":
+            b_d -= 1
+        elif tok == "(":
+            p_d += 1
+        elif tok == ")":
+            p_d -= 1
+        elif tok == "[":
+            k_d += 1
+        elif tok == "]":
+            k_d -= 1
+        if b_d < 0 or p_d < 0 or k_d < 0:
+            return None
+    if b_d != 0 or p_d != 0 or k_d != 0:
+        return None
+    return out
+
+
+def rust_non_test_code_unchanged(baseline_src: str, modified_src: str) -> bool:
+    """Returns True iff `modified_src` and `baseline_src` have identical Rust tokens outside #[cfg(test)] / #[test] items."""
+    base_tokens = _tokenize_rust(baseline_src)
+    mod_tokens = _tokenize_rust(modified_src)
+    if base_tokens is None or mod_tokens is None:
+        return False
+    # Ensure modified_src actually added at least one test-attributed item if tokens changed
+    if base_tokens == mod_tokens:
+        return False
+    stripped_base = _strip_rust_test_tokens(base_tokens)
+    stripped_mod = _strip_rust_test_tokens(mod_tokens)
+    if stripped_base is None or stripped_mod is None:
+        return False
+    return stripped_base == stripped_mod
+
+
+def _strip_safe_cargo_toml_sections(toml_text: str) -> list[str]:
+    """Returns normalized non-empty, non-comment lines outside [dev-dependencies], [[test]], and [[bench]]."""
+    kept: list[str] = []
+    in_safe_section = False
+    for raw_line in toml_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        m = _TOML_HEADER_RE.match(stripped)
+        if m:
+            header = m.group(1).strip()
+            in_safe_section = bool(_SAFE_CARGO_SECTION_RE.match(header))
+            if not in_safe_section:
+                kept.append(stripped)
+            continue
+        if not in_safe_section:
+            kept.append(stripped)
+    return kept
+
+
+def _split_top_level_starlark_statements(src: str) -> list[str] | None:
+    """Splits a BUILD / BUILD.bazel file into normalized top-level statements, failing closed on unbalanced parens."""
+    stmts: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    in_quote: str | None = None
+    triple = False
+    n = len(src)
+    i = 0
+
+    while i < n:
+        ch = src[i]
+        if in_quote is not None:
+            cur.append(ch)
+            if ch == "\\":
+                if i + 1 < n:
+                    cur.append(src[i + 1])
+                    i += 2
+                    continue
+            if triple:
+                if src[i : i + 3] == in_quote * 3:
+                    cur.extend([in_quote, in_quote])
+                    i += 3
+                    in_quote = None
+                    triple = False
+                    continue
+            elif ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+
+        if ch == "#":
+            nl = src.find("\n", i + 1)
+            i = n if nl == -1 else nl
+            continue
+
+        if ch in ('"', "'"):
+            if src[i : i + 3] == ch * 3:
+                in_quote = ch
+                triple = True
+                cur.extend([ch, ch, ch])
+                i += 3
+                continue
+            in_quote = ch
+            triple = False
+            cur.append(ch)
+            i += 1
+            continue
+
+        if ch in "([{":
+            depth += 1
+            cur.append(ch)
+        elif ch in ")]}":
+            depth -= 1
+            if depth < 0:
+                return None
+            cur.append(ch)
+        elif ch == "\n" and depth == 0:
+            stmt = "".join(cur).strip()
+            if stmt:
+                stmts.append(stmt)
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+
+    if depth != 0 or in_quote is not None:
+        return None
+    tail = "".join(cur).strip()
+    if tail:
+        stmts.append(tail)
+    return stmts
+
+
+def _bazel_build_only_adds_test_targets(baseline_src: str, modified_src: str) -> bool:
+    """Returns True iff every baseline top-level statement is preserved verbatim and new ones are load() or *_test()."""
+    base_stmts = _split_top_level_starlark_statements(baseline_src)
+    mod_stmts = _split_top_level_starlark_statements(modified_src)
+    if base_stmts is None or mod_stmts is None or len(mod_stmts) < len(base_stmts):
+        return False
+
+    # Verify baseline statements appear in order unchanged as a subsequence of mod_stmts
+    b_idx = 0
+    added_stmts: list[str] = []
+    for stmt in mod_stmts:
+        if b_idx < len(base_stmts) and stmt == base_stmts[b_idx]:
+            b_idx += 1
+        else:
+            added_stmts.append(stmt)
+    if b_idx != len(base_stmts) or not added_stmts:
+        return False
+
+    return all(bool(_ALLOWED_BAZEL_CALL_RE.match(s)) for s in added_stmts)
 
 
 @dataclass
@@ -77,9 +562,9 @@ CMD_EXIT_CODE=$?
 set -e
 echo "=================================================================="
 if [[ $CMD_EXIT_CODE -ne 0 ]]; then
-  echo "[Mjolnir PoC] VERDICT: VULNERABILITY REPRODUCED (exit code: $CMD_EXIT_CODE)"
+  echo "[Mjolnir PoC] COMMAND FAILED (exit code $CMD_EXIT_CODE)"
 else
-  echo "[Mjolnir PoC] VERDICT: COMMAND RETURNED 0"
+  echo "[Mjolnir PoC] COMMAND RETURNED 0"
 fi
 echo "=================================================================="
 exit $CMD_EXIT_CODE
@@ -134,6 +619,13 @@ class WorktreeSandbox:
             text=True,
             check=False,
         )
+
+    def _read_baseline_file(self, rel_path: str) -> str | None:
+        """Reads the committed HEAD baseline contents of `rel_path`, or None if newly added."""
+        res = self._run_git("show", f"HEAD:{rel_path}")
+        if res.returncode != 0:
+            return None
+        return res.stdout
 
     def _init_local_git_repo(self) -> None:
         """Copies source tree and initializes a lightweight local git repo for non-git directories."""
@@ -206,6 +698,7 @@ class WorktreeSandbox:
                     patterns = [
                         ".mjolnir_tags*",
                         "tags*",
+                        "MODULE.bazel.lock",
                         "target/",
                         CARGO_TARGET_CACHE_SUBDIR + "/",
                         POC_WORKTREES_SUBDIR + "/",
@@ -343,23 +836,17 @@ class WorktreeSandbox:
     def get_diff(self) -> str:
         """Computes unified diff across all modified or added files using git."""
         self._run_git("add", "-N", ".")
-        res = self._run_git("diff", "HEAD", "--", ":!.mjolnir_tags*", ":!tags*")
+        res = self._run_git("diff", "HEAD", "--", *SANDBOX_GIT_DIFF_EXCLUDES)
         return res.stdout if res.returncode == 0 else ""
 
     def get_modified_files(self) -> list[str]:
         """Returns list of relative paths for all modified or newly created files."""
         self._run_git("add", "-N", ".")
-        res = self._run_git("diff", "--name-only", "HEAD", "--", ":!.mjolnir_tags*", ":!tags*")
+        res = self._run_git("diff", "--name-only", "HEAD", "--", *SANDBOX_GIT_DIFF_EXCLUDES)
         return [line.strip() for line in res.stdout.splitlines() if line.strip()]
 
-    def is_test_or_harness_path(self, rel_path: str) -> bool:
-        """Checks if a file path belongs to a test suite or harness/build configuration."""
+    def _has_test_path_token(self, rel_path: str) -> bool:
         p = Path(rel_path)
-        lower_name = p.name.lower()
-        if lower_name.startswith((".mjolnir_tags", "tags")):
-            return True
-        if lower_name in BUILD_CONFIGURATION_FILES:
-            return True
         tokens = {
             tok.lower()
             for part in (*p.parts[:-1], p.stem)
@@ -367,31 +854,81 @@ class WorktreeSandbox:
         }
         return bool(tokens & self.test_path_tokens)
 
+    def is_test_or_harness_path(self, rel_path: str) -> bool:
+        """Checks if a file path belongs directly to a dedicated test/harness directory or lockfile."""
+        p = Path(rel_path)
+        lower_name = p.name.lower()
+        if lower_name.startswith((".mjolnir_tags", "tags")):
+            return True
+        if lower_name in _LOCKFILE_NAMES:
+            return True
+        return self._has_test_path_token(rel_path)
+
+    def _is_safe_build_config_modification(self, rel_path: str) -> bool:
+        """Verifies that edits to non-test build manifests only add dev-dependencies or test rules."""
+        p = Path(rel_path)
+        lower_name = p.name.lower()
+        if lower_name not in BUILD_CONFIGURATION_FILES:
+            return False
+        if lower_name in _LOCKFILE_NAMES or self._has_test_path_token(rel_path):
+            return True
+
+        diff = self._run_git("diff", "HEAD", "--", rel_path).stdout
+        if any(line.startswith("-") and not line.startswith("---") for line in diff.splitlines()):
+            return False
+
+        mod_file = self.worktree_dir / rel_path
+        if not mod_file.is_file():
+            return False
+        baseline_src = self._read_baseline_file(rel_path)
+        if baseline_src is None:
+            return False
+        modified_src = mod_file.read_text(encoding="utf-8", errors="replace")
+
+        if lower_name == "cargo.toml":
+            return _strip_safe_cargo_toml_sections(baseline_src) == _strip_safe_cargo_toml_sections(
+                modified_src
+            )
+
+        if lower_name in _BAZEL_BUILD_NAMES:
+            return _bazel_build_only_adds_test_targets(baseline_src, modified_src)
+
+        return False
+
     def has_production_code_modifications(self) -> bool:
-        """Returns True if any non-test, non-harness production source file was modified or added."""
+        """Returns True if any non-test production source or build target was modified or added."""
         for rel in self.get_modified_files():
             if self.is_test_or_harness_path(rel):
                 continue
-            # If a source file was modified, verify that no existing baseline lines were removed
+
+            lower_name = Path(rel).name.lower()
+            if lower_name in BUILD_CONFIGURATION_FILES:
+                if self._is_safe_build_config_modification(rel):
+                    continue
+                return True
+
+            # Reject if any existing baseline lines were deleted or altered
             diff = self._run_git("diff", "HEAD", "--", rel).stdout
             if any(
                 line.startswith("-") and not line.startswith("---") for line in diff.splitlines()
             ):
                 return True
-            # In languages like Rust, tests can be inline (e.g. #[cfg(test)] mod tests).
-            # If all additions belong to test modules/functions, treat as test code.
-            if (
-                "#[test]" in diff
-                or "#[cfg(test)]" in diff
-                or "mod tests" in diff
-                or "mod test" in diff
-            ):
-                continue
+
+            # For Rust files with inline #[cfg(test)] / #[test] additions, verify lexical
+            # token-level invariance of all code outside test-attributed items.
+            if lower_name.endswith(".rs"):
+                baseline_src = self._read_baseline_file(rel)
+                mod_path = self.worktree_dir / rel
+                if baseline_src is not None and mod_path.is_file():
+                    modified_src = mod_path.read_text(encoding="utf-8", errors="replace")
+                    if rust_non_test_code_unchanged(baseline_src, modified_src):
+                        continue
+
             return True
         return False
 
     def count_removed_baseline_lines(self) -> int:
-        """Counts existing baseline lines deleted or modified in non-test production files."""
+        """Counts existing baseline lines deleted or modified in non-test production/build files."""
         prod_files = [f for f in self.get_modified_files() if not self.is_test_or_harness_path(f)]
         if not prod_files:
             return 0
@@ -401,6 +938,38 @@ class WorktreeSandbox:
             for line in res.stdout.splitlines()
             if line.startswith("-") and not line.startswith("---")
         )
+
+    @staticmethod
+    def is_vacuous_test_output(output: str) -> bool:
+        """Returns True when a test runner succeeded while executing 0 test cases (vacuous filter)."""
+        text = output or ""
+        if not text.strip():
+            return False
+
+        libtest_matches = _LIBTEST_SUMMARY_RE.findall(text)
+        if libtest_matches:
+            total_ran = sum(int(passed) + int(failed) for passed, failed in libtest_matches)
+            if total_ran == 0:
+                return True
+
+        nextest_matches = _NEXTEST_SUMMARY_RE.findall(text)
+        if nextest_matches and sum(int(n) for n in nextest_matches) == 0:
+            return True
+
+        if _GTEST_ZERO_RUN_RE.search(text):
+            gtest_passed = [int(n) for n in _GTEST_PASSED_RE.findall(text)]
+            if sum(gtest_passed) == 0:
+                return True
+
+        lower = text.lower()
+        if "collected 0 items" in lower or "no tests ran in " in lower:
+            return True
+        if "no tests were found!!!" in lower:
+            return True
+        if _BAZEL_ZERO_TESTS_RE.search(text):
+            return True
+
+        return False
 
     def reset(self) -> str:
         """Restores worktree back to clean HEAD, preserving build target caches."""
