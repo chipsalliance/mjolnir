@@ -77,9 +77,16 @@ async def discovery_phase(ctx: Context, node_input: list[str] | None = None) -> 
     batch_size = ctx.state["batch_size"]
     run_dir = ctx.state.get("run_dir")
 
+    active_extensions = {
+        Path(f).suffix.lstrip(".").lower() for f in target_files if Path(f).suffix
+    } or set(ctx.state.get("extensions") or [])
+
     auditor_tools = get_auditor_tools(enable_project_expert=enable_project_expert)
     auditor_instruction = build_auditor_instruction(
-        threat_model, project_summary, tools=auditor_tools
+        threat_model,
+        project_summary,
+        tools=auditor_tools,
+        extensions=active_extensions,
     )
 
     with PhaseContextCache(
@@ -95,6 +102,7 @@ async def discovery_phase(ctx: Context, node_input: list[str] | None = None) -> 
             project_summary,
             cached_content=cache.cache_name,
             enable_project_expert=enable_project_expert,
+            extensions=active_extensions,
         )
 
         diff_base = ctx.state.get("diff_base")
