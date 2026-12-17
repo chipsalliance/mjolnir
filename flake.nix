@@ -122,7 +122,7 @@
               makeWrapper ${pythonEnv}/bin/python3 $out/bin/mjolnir-run \
                 --add-flags "$out/lib/main.py" \
                 --prefix PYTHONPATH : "$out/lib" \
-                --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.git pkgs.ripgrep pkgs.universal-ctags pkgs.ast-grep ]}" \
+                --prefix PATH : "${pkgs.lib.makeBinPath ([ pkgs.git pkgs.ripgrep pkgs.universal-ctags pkgs.ast-grep ] ++ pkgs.lib.optional pkgs.stdenv.isLinux pkgs.bubblewrap)}" \
                 --set GOOGLE_API_USE_CLIENT_CERTIFICATE false
             '';
           };
