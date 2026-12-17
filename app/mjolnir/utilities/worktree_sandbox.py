@@ -1,6 +1,14 @@
 # Licensed under the Apache-2.0 license
 # SPDX-License-Identifier: Apache-2.0
-"""Isolated scratch worktree sandbox for Proof-of-Concept synthesis and verification."""
+"""Isolated scratch worktree sandbox for Proof-of-Concept synthesis and verification.
+
+Security Architecture Note:
+- Executes child build/test commands via explicit argument lists (`subprocess.run(..., shell=False)`
+  wrapping `bwrap --ro-bind / / --tmpfs /tmp --unshare-net --die-with-parent -- bash -c ...` on Linux)
+  with host cloud/SSH credential directories masked by `--tmpfs` and outbound network disabled.
+- Canonicalizes and boundary-checks all worktree file writes (`Path.resolve().is_relative_to(...)`)
+  and validates harness command tokens against path escapes and disallowed binaries.
+"""
 
 import asyncio
 from contextvars import ContextVar
@@ -8,6 +16,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 
@@ -80,6 +89,9 @@ exit $CMD_EXIT_CODE
 class WorktreeSandbox:
     """Manages an isolated scratch worktree for PoC synthesis and verification."""
 
+    _bwrap_netns_supported: bool | None = None
+    _bwrap_bin_cached: str | None = None
+
     def __init__(
         self,
         source_code_dir: Path,
@@ -87,11 +99,13 @@ class WorktreeSandbox:
         vuln_id: str,
         keep_worktree: bool = False,
         extra_test_path_tokens: list[str] | set[str] | None = None,
+        isolate_network: bool = True,
     ) -> None:
         self.source_code_dir = source_code_dir.resolve()
         self.workspace_dir = workspace_dir.resolve()
         self.vuln_id = vuln_id
         self.keep_worktree = keep_worktree
+        self.isolate_network = isolate_network
         self.test_path_tokens = TEST_PATH_TOKENS | {
             tok.lower()
             for raw in (extra_test_path_tokens or ())
@@ -208,6 +222,39 @@ class WorktreeSandbox:
             self.reset()
 
         self._apply_sandbox_shell_hook()
+        self._prewarm_cargo_dependencies()
+
+    def _prewarm_cargo_dependencies(self) -> None:
+        """Fetches Cargo crate dependencies once on the clean baseline before network-isolated PoC runs."""
+        if not self.isolate_network or not (self.worktree_dir / "Cargo.toml").exists():
+            return
+        marker = self.workspace_dir / ".mjolnir_cargo_fetched"
+        if marker.exists() or not shutil.which("cargo"):
+            return
+        env = self._build_env()
+        res = subprocess.run(
+            ["cargo", "fetch", "--locked"],
+            cwd=str(self.worktree_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        if res.returncode != 0:
+            subprocess.run(
+                ["cargo", "fetch"],
+                cwd=str(self.worktree_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                check=False,
+            )
+        try:
+            marker.write_text("ok\n", encoding="utf-8")
+        except OSError:
+            pass
 
     def _sync_to_source_head(self) -> None:
         """Ensures an existing worktree is aligned with source_code_dir's current HEAD."""
@@ -283,8 +330,13 @@ class WorktreeSandbox:
             self.reset()
 
     def write_file(self, rel_path: str, content: str) -> None:
-        """Writes content to a file inside the worktree."""
-        target_path = self.worktree_dir / rel_path
+        """Writes content to a file inside the worktree after verifying workspace path boundaries."""
+        if "\x00" in rel_path:
+            raise ValueError("Invalid null byte in worktree file path.")
+        wt_root = self.worktree_dir.resolve()
+        target_path = (wt_root / rel_path).resolve()
+        if target_path == wt_root or not target_path.is_relative_to(wt_root):
+            raise ValueError(f"Path '{rel_path}' escapes sandbox worktree '{wt_root}'.")
         target_path.parent.mkdir(parents=True, exist_ok=True)
         target_path.write_text(content, encoding="utf-8")
 
@@ -376,16 +428,239 @@ class WorktreeSandbox:
                 env["CARGO_TARGET_DIR"] = str(cache_target)
         return env
 
+    @classmethod
+    def _probe_bwrap_netns(cls) -> str | None:
+        """Probes once whether `bwrap --ro-bind / / --unshare-net` is available on this host."""
+        bwrap_bin = shutil.which("bwrap")
+        if not bwrap_bin:
+            cls._bwrap_netns_supported = False
+            cls._bwrap_bin_cached = None
+            return None
+        if cls._bwrap_netns_supported is not None and cls._bwrap_bin_cached == bwrap_bin:
+            return bwrap_bin if cls._bwrap_netns_supported else None
+        probe = subprocess.run(
+            [bwrap_bin, "--ro-bind", "/", "/", "--unshare-net", "true"],
+            capture_output=True,
+            check=False,
+        )
+        cls._bwrap_bin_cached = bwrap_bin
+        cls._bwrap_netns_supported = probe.returncode == 0
+        if not cls._bwrap_netns_supported:
+            logger.warning(
+                "bwrap --unshare-net unavailable on this host kernel; running harness command without netns."
+            )
+            return None
+        return bwrap_bin
+
+    def _wrap_bwrap_command(self, cmd: list[str], env: dict[str, str]) -> list[str]:
+        """Wraps a harness command inside a read-only root + `--unshare-net` Bubblewrap sandbox."""
+        if not self.isolate_network:
+            return cmd
+        bwrap_bin = self._probe_bwrap_netns()
+        if not bwrap_bin:
+            return cmd
+
+        wt_resolved = self.worktree_dir.resolve()
+        src_resolved = self.source_code_dir.resolve()
+        home_dir = Path.home().resolve()
+
+        bwrap_cmd: list[str] = [
+            bwrap_bin,
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+            "--setenv",
+            "TMPDIR",
+            "/tmp",
+            "--setenv",
+            "TMP",
+            "/tmp",
+            "--setenv",
+            "TEMP",
+            "/tmp",
+        ]
+
+        # Re-expose baseline source_code_dir read-only when located under /tmp (e.g., evaluation
+        # snapshots) so git worktree metadata (.git/worktrees/scratch) and tag symlinks resolve.
+        if src_resolved.exists() and src_resolved != wt_resolved:
+            bwrap_cmd.extend(["--ro-bind", str(src_resolved), str(src_resolved)])
+
+        # Mask host cloud/SSH/VCS credential directories & files from PoC child processes
+        for cred_rel in (".config/gcloud", ".aws", ".ssh", ".gnupg", ".kube"):
+            cred_dir = home_dir / cred_rel
+            if cred_dir.is_dir() and not wt_resolved.is_relative_to(cred_dir.resolve()):
+                bwrap_cmd.extend(["--tmpfs", str(cred_dir.resolve())])
+        for cred_file_rel in (".netrc", ".git-credentials"):
+            cred_file = home_dir / cred_file_rel
+            if cred_file.is_file():
+                bwrap_cmd.extend(["--ro-bind", "/dev/null", str(cred_file.resolve())])
+
+        # Mount only the scratch worktree and build/package caches writable
+        candidate_writable: list[Path] = [
+            wt_resolved,
+            Path(env["CARGO_TARGET_DIR"]).resolve(),
+            Path(env.get("CARGO_HOME") or (home_dir / ".cargo")),
+            home_dir / ".cache" / "bazel",
+            home_dir / ".cache" / "bazelisk",
+        ]
+        for env_key in ("BAZELISK_HOME", "SHARED_DISK_CACHE", "SHARED_REPO_CACHE"):
+            if env.get(env_key):
+                candidate_writable.append(Path(env[env_key]))
+
+        seen_mounts: set[Path] = set()
+        writable_mounts: list[Path] = []
+        for raw_p in candidate_writable:
+            if not raw_p.exists():
+                continue
+            rp = raw_p.resolve()
+            if rp not in seen_mounts:
+                seen_mounts.add(rp)
+                writable_mounts.append(rp)
+
+        for mp in sorted(writable_mounts, key=lambda p: len(p.parts)):
+            bwrap_cmd.extend(["--bind", str(mp), str(mp)])
+
+        bwrap_cmd.extend(
+            [
+                "--chdir",
+                str(wt_resolved),
+                "--unshare-net",
+                "--die-with-parent",
+                "--",
+                *cmd,
+            ]
+        )
+        return bwrap_cmd
+
+    def validate_harness_command(self, command: str) -> str | None:
+        """Validates that a harness command only executes build/test tools within the sandbox workspace.
+
+        Returns an error message if out-of-workspace path traversal or disallowed shell/network
+        exploration is detected, or None if the command is permitted.
+        """
+        stripped = command.strip()
+        if not stripped:
+            return "Empty harness command."
+
+        disallowed_bins = {
+            "find",
+            "locate",
+            "mlocate",
+            "plocate",
+            "grep",
+            "egrep",
+            "fgrep",
+            "rg",
+            "ag",
+            "ack",
+            "cat",
+            "head",
+            "tail",
+            "less",
+            "more",
+            "ls",
+            "tree",
+            "du",
+            "df",
+            "curl",
+            "wget",
+            "nc",
+            "ncat",
+            "netcat",
+            "socat",
+            "ssh",
+            "scp",
+            "sftp",
+            "ftp",
+            "telnet",
+            "ping",
+            "dig",
+            "nslookup",
+        }
+        try:
+            tokens = shlex.split(stripped, posix=True)
+        except ValueError:
+            tokens = stripped.split()
+
+        # 1. Check command verbs at the start of the command and after shell control operators
+        expect_cmd = True
+        for tok in tokens:
+            if tok in (";", "&&", "||", "|", "&"):
+                expect_cmd = True
+                continue
+            if expect_cmd:
+                if "=" in tok and not tok.startswith(("/", ".", "-")):
+                    continue
+                cmd_name = Path(tok).name.lower()
+                if cmd_name in disallowed_bins:
+                    return (
+                        f"Access denied: '{cmd_name}' is not permitted in run_harness_command. "
+                        "Use workspace-scoped tools (read_file, grep_search, glob, ctags_search, ast_search) "
+                        "to inspect source files, and use run_harness_command strictly for offline "
+                        "build/test execution (e.g., cargo test, bazel test, verilator, make)."
+                    )
+                expect_cmd = False
+
+        # 2. Check all tokens for paths escaping the sandbox workspace
+        allowed_roots = (
+            self.worktree_dir.resolve(),
+            self.workspace_dir.resolve(),
+            self.source_code_dir.resolve(),
+            Path("/nix/store"),
+            Path("/dev"),
+        )
+        for tok in tokens:
+            candidate = tok.split("=", 1)[1] if "=" in tok and tok.startswith("-") else tok
+            if not candidate or candidate.startswith("//"):
+                continue
+            if (
+                candidate.startswith(("/", "~", "../"))
+                or "/../" in candidate
+                or candidate == ".."
+                or candidate.endswith("/..")
+            ):
+                expanded = Path(os.path.expanduser(candidate))
+                resolved = (
+                    expanded.resolve()
+                    if expanded.is_absolute()
+                    else (self.worktree_dir / expanded).resolve()
+                )
+                if not any(
+                    resolved == root or resolved.is_relative_to(root) for root in allowed_roots
+                ):
+                    return (
+                        f"Access denied: Path '{tok}' resolves outside the isolated repository "
+                        f"workspace ({self.worktree_dir}). All harness commands must remain "
+                        "strictly within the repository workspace."
+                    )
+        return None
+
     async def run_harness_command_async(
         self, command: str, timeout_seconds: int = HARNESS_COMMAND_TIMEOUT_SECONDS
     ) -> CommandRecord:
         """Executes a test harness command inside the isolated sandbox and records its output."""
+        violation = self.validate_harness_command(command)
+        if violation is not None:
+            logger.warning(f"      [PoC Sandbox] Blocked command: {command} ({violation})")
+            return CommandRecord(
+                command=command,
+                returncode=126,
+                output=violation,
+            )
+
         effective_timeout = max(5, min(timeout_seconds, HARNESS_COMMAND_TIMEOUT_SECONDS))
         env = self._build_env()
+        wrapped_cmd = self._wrap_bwrap_command(["bash", "-c", command], env=env)
 
         res = await asyncio.to_thread(
             run_command_capture,
-            ["bash", "-c", command],
+            wrapped_cmd,
             cwd=str(self.worktree_dir),
             timeout=effective_timeout,
             env=env,
